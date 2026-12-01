@@ -54,6 +54,11 @@ all, `[real]   <culture> (<out_dir>): every trace shorter than one window, no
 row`. The sidecar's provenance (outside the contract digest, amendment 3)
 records too_short = {"traces": <total>, "wells_without_rows": [<out_dir>,
 ...]} (0 and [] when none); latent_spec is unchanged.
+It also records the extraction (Block 12; SBI D-227, D-226): extraction =
+{"gaussian_window_s": the manifest's preprocessing.gaussian_window [s],
+"mfr_threshold_hz": its mfr_threshold [Hz], "mfr_max_hz": its
+preprocessing.get("mfr_max") [Hz] or null, "rate_rule": "applied"} (the real
+arm's electrodes were selected by the two thresholds).
 per_class[c]["wells"] counts the wells with rows. Every well of the
 manifest, the ones a cohort map leaves out included, must have an out_dir of
 three components or more, <class>/<root>/<well...> (amendment 2, F5): checked
@@ -132,7 +137,7 @@ def build_real(cfg, log=print):
     if not man["_digest"].startswith(cfg.cohort_manifest_sha256_prefix):
         raise RealRefused("cohort manifest sha256 %s, the profile expects %s"
                           % (man["_digest"][:16], cfg.cohort_manifest_sha256_prefix))
-    dt, _sigma, eps, _rec = CM.sim_preprocessing_from_manifest(man)
+    dt, sigma, eps, _rec = CM.sim_preprocessing_from_manifest(man)
     if eps != cfg.n_e:
         raise RealRefused("electrodes_per_subset %d, the profile's n_e %d (D-043)" % (eps, cfg.n_e))
     cmap = None if cfg.cohort_map is None else CMAP.read_cohort_map(cfg.cohort_map, man)
@@ -203,6 +208,7 @@ def build_real(cfg, log=print):
                     "manifest_sha256": man["_digest"], "n_wells": n_wells,
                     "n_wells_manifest": len(man["wells"]), "cohort_map": cmap,
                     "below_floor": int(np.sum(below)),
+                    "extraction": EXP.extraction_provenance(man, sigma, EXP.RATE_APPLIED),
                     "too_short": {"traces": int(sum(short.values())),
                                   "wells_without_rows": [d for _c, _w, d in no_row]},
                     "too_short_per_class": short, "too_short_wells": no_row}
@@ -246,7 +252,7 @@ def main(argv=None):
             theta_withheld=False, arm="R",
             extra={"per_class": info["per_class"], "below_floor": info["below_floor"],
                    "n_wells": info["n_wells"], "too_short": info["too_short"],
-                   "real_version": REAL_VERSION,
+                   "real_version": REAL_VERSION, "extraction": info["extraction"],
                    "host": socket.gethostname(),
                    "built": _dt.datetime.now().astimezone().isoformat(timespec="seconds")})
         path = os.path.join(out_root, "shard_0000.npz")
