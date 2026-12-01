@@ -22,13 +22,26 @@ pre-Stage-D schema) -- equal values do not make it this extraction's archive
 (Stage C, 2026-09-28).
 
 Gating fields, real arm (raise on mismatch): every name in
-cohort_config.PREPROCESSING_FIELDS, plus n_units and manifest_version.
+cohort_config.PREPROCESSING_FIELDS, plus n_units and manifest_version (and,
+since Block 11, mfr_max when the manifest holds it; see below).
 
 Sim arm (decision 2026-09-21): the export CONFORMS w_size and gaussian_window
 (Delta_t, sigma_sm) to the manifest; ASSERTS electrodes_per_subset against
 the campaign's own n_e (geometry, which can only be checked); and RECORDS
 mfr_threshold and n_subsets without applying either -- the sim tile has no
 electrode-level MFR rule and no multiplicity, and never will.
+
+[2026-12-01, Block 11; D-214, D-225, D-227] The upper rate threshold
+mfr_max = theta_hi [Hz] is an OPTIONAL preprocessing field
+(cohort_config.OPTIONAL_PREPROCESSING_FIELDS). Rule, real arm: with
+MFR_e = N_e / T_rec over the whole recording, electrode e is valid iff
+mfr_threshold <= MFR_e and (mfr_max is None or MFR_e <= mfr_max), both ends
+inclusive. The manifest's preprocessing holds "mfr_max" only when the cohort
+sets it, and its gating lists then name it (real: gating; sim: recorded,
+never applied, D-227). Absent key = None; absent against present, or two
+different values, is a mismatch and raises like any gating field. A
+manifest without it is, byte for byte, the manifest written before Block 11.
+MANIFEST_VERSION stays 1.
 
 Pure ASCII, LF only (hpc-python-compat). numpy only.
 """
@@ -47,6 +60,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 from cohort_config import (PREPROCESSING_FIELDS, PTRAIN_FIELDS,         # noqa: E402
+                           OPTIONAL_PREPROCESSING_FIELDS,
                            SUBREGION_PREFIX, load_cohort,
                            preprocessing_dict, ptrain_dict)
 
@@ -67,6 +81,15 @@ GATING_REAL = tuple(PREPROCESSING_FIELDS) + ("n_units", "manifest_version")
 CONFORMED_SIM = ("w_size", "gaussian_window")
 ASSERTED_SIM = ("electrodes_per_subset",)
 RECORDED_SIM = ("mfr_threshold", "n_subsets", "fs_raw", "index_base", "grid_width")
+
+
+def _same_optional(a, b):
+    """Equality of an OPTIONAL preprocessing value (Block 11): None (key
+    absent) equals only None; two numbers are compared exactly, as the
+    gating fields are."""
+    if a is None or b is None:
+        return a is None and b is None
+    return bool(np.isclose(float(a), float(b), rtol=0.0, atol=0.0))
 
 
 class ManifestError(RuntimeError):
@@ -237,6 +260,11 @@ def build_manifest(config_json, manifest_tsv, flags_path, extract_root=None,
         return getter(frags[0])
 
     measured = {k: const(k, lambda f, k=k: f["meta"][k]) for k in PREPROCESSING_FIELDS}
+    # [2026-12-01, Block 11] the optional fields: constant across the cohort
+    # (an absent key is None, so absent in one fragment and present in
+    # another is NOT constant), then equal to the plan in step 3.
+    measured_opt = {k: const(k, lambda f, k=k: f["meta"].get(k))
+                    for k in OPTIONAL_PREPROCESSING_FIELDS}
     # [2026-10-01] how the files were READ (fragments of extractor version 4
     # carry the three PTRAIN_FIELDS; older fragments do not, and record None).
     # Constant across the cohort; equal to the plan where recorded. Not in
@@ -262,11 +290,18 @@ def build_manifest(config_json, manifest_tsv, flags_path, extract_root=None,
             float(m), float(p), rtol=0.0, atol=0.0)
         if not same:
             bad.append((k, m, p))
+    for k in OPTIONAL_PREPROCESSING_FIELDS:
+        m, p = measured_opt[k], plan.get(k)
+        if not _same_optional(m, p):
+            bad.append((k, m, p))
     if bad:
         raise ManifestError(
             "measured preprocessing disagrees with the configured plan on %s "
             "(field, measured, configured). The manifest is NOT written."
             % (bad,))
+    held_opt = [k for k in OPTIONAL_PREPROCESSING_FIELDS if measured_opt[k] is not None]
+    for k in held_opt:
+        measured[k] = float(measured_opt[k])
     if fs_ifr is None or abs(float(fs_ifr) * float(measured["w_size"]) - 1.0) > 1e-9:
         raise ManifestError("fs_ifr %r is not 1 / w_size (%r)"
                             % (fs_ifr, measured["w_size"]))
@@ -340,10 +375,12 @@ def build_manifest(config_json, manifest_tsv, flags_path, extract_root=None,
             "config_file": sha256_file(config_json),
             "cohort_block": _sha256_text(json.dumps(cohort_block, sort_keys=True)),
         },
-        "gating": {"real": list(GATING_REAL),
+        # [Block 11] an optional field held by the manifest is gating on the
+        # real arm and recorded (never applied) on the simulated arm.
+        "gating": {"real": list(GATING_REAL) + held_opt,
                    "sim_conformed": list(CONFORMED_SIM),
                    "sim_asserted": list(ASSERTED_SIM),
-                   "sim_recorded": list(RECORDED_SIM)},
+                   "sim_recorded": list(RECORDED_SIM) + held_opt},
         "wells": wells,
         "T_rec_range": [min(w["T_rec"] for w in wells if w["T_rec"] is not None),
                         max(w["T_rec"] for w in wells if w["T_rec"] is not None)],
@@ -430,7 +467,12 @@ def _fields_from(src, keys, label):
         raise ManifestError(
             "%s: manifest_version %r is not an integer, so it is not the "
             "schema a cohort manifest traces. Not exported." % (label, ver))
-    return ({k: _native(src[k]) for k in PREPROCESSING_FIELDS}, ver)
+    out = {k: _native(src[k]) for k in PREPROCESSING_FIELDS}
+    # [Block 11] an optional field is returned only when the archive holds it
+    for k in OPTIONAL_PREPROCESSING_FIELDS:
+        if k in keys:
+            out[k] = _native(src[k])
+    return (out, ver)
 
 
 def _archive_fields(archive, label):
@@ -457,6 +499,10 @@ def assert_archive_matches_manifest(archive, manifest, what="archive"):
     the manifest's do not rescue it); ManifestError if its manifest_version
     differs from the manifest's, or naming every disagreeing field. Returns
     the archive's preprocessing dict on success.
+
+    [2026-12-01, Block 11] The OPTIONAL fields (mfr_max) are compared too: an
+    absent key is None, so an archive without mfr_max against a manifest
+    with it, the reverse, or two different values, each raise.
     """
     got, ver = _archive_fields(archive, what)
     want_ver = int(manifest.get("manifest_version", -1))
@@ -472,6 +518,10 @@ def assert_archive_matches_manifest(archive, manifest, what="archive"):
             float(g), float(w), rtol=0.0, atol=0.0)
         if not same:
             bad.append((k, g, w))
+    for k in OPTIONAL_PREPROCESSING_FIELDS:
+        g, w = got.get(k), want.get(k)
+        if not _same_optional(g, w):
+            bad.append((k, g, w))
     if bad:
         raise ManifestError(
             "%s disagrees with cohort manifest %s on %s (field, archive, "
@@ -482,11 +532,17 @@ def assert_archive_matches_manifest(archive, manifest, what="archive"):
 def sim_preprocessing_from_manifest(manifest):
     """SIM ARM. The values the sim export must CONFORM to, and those it only
     records. Returns (dt, sigma_sm, n_e_expected, recorded) with recorded a
-    dict of the RECORDED_SIM fields for the sidecar."""
+    dict of the RECORDED_SIM fields for the sidecar.
+
+    [2026-12-01, Block 11; D-227] recorded also holds each OPTIONAL field
+    (mfr_max) the manifest holds: recorded, never applied on this arm."""
     p = manifest["preprocessing"]
+    recorded = {k: p[k] for k in RECORDED_SIM}
+    for k in OPTIONAL_PREPROCESSING_FIELDS:
+        if k in p:
+            recorded[k] = p[k]
     return (float(p["w_size"]), float(p["gaussian_window"]),
-            int(p["electrodes_per_subset"]),
-            {k: p[k] for k in RECORDED_SIM})
+            int(p["electrodes_per_subset"]), recorded)
 
 
 def assert_sim_geometry(manifest, n_e, what="sim campaign"):

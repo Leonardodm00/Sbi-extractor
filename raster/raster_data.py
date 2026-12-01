@@ -40,6 +40,18 @@ D-028  window_bounds: the half-open window [t0, t1) in seconds,
        0 <= t0 < t1 <= T_rec; a spike at raw sample s is at s / fs_raw.
 D-029  nothing here computes a rate trace.
 
+[2026-12-01, Block 11; D-214, D-225] The upper rate threshold. When the
+manifest holds preprocessing.mfr_max = theta_hi [Hz], the active set V of a
+well is the extractor's valid set in full: with MFR_e = N_e / T_rec over the
+whole recording [Hz] (N_e the spike count of electrode e, T_rec [s]),
+    e in V  iff  mfr_threshold <= MFR_e  and  MFR_e <= mfr_max,
+both ends inclusive; without it, V = {e : MFR_e >= mfr_threshold} as before.
+The record's discarded list is then every present electrode outside V, and
+the check against it, the cache and the common-preprocessing check carry
+mfr_max (only when held: a cohort without it reads, caches and records
+exactly as before). The figure's title text is raster_plot.py's and is not
+changed by Block 11.
+
 Pure ASCII, LF only (hpc-python-compat).
 """
 
@@ -137,6 +149,8 @@ class CohortInfo:
     grid_width: int
     mfr_threshold: float
     wells: Tuple[WellRecord, ...]
+    # [Block 11] theta_hi [Hz] when the manifest holds it, else None
+    mfr_max: Optional[float] = None
 
 
 def _same_number(a, b):
@@ -145,6 +159,24 @@ def _same_number(a, b):
         return float(a) == float(b)
     except (TypeError, ValueError):
         return False
+
+
+def _same_optional(a, b):
+    """[Block 11] Equality of an optional recorded value: None (key absent)
+    equals only None; numbers compare exactly."""
+    if a is None or b is None:
+        return a is None and b is None
+    return _same_number(a, b)
+
+
+def _is_active(mfr, mfr_threshold, mfr_max=None):
+    """[Block 11] The extractor's rule for one electrode: True iff
+    mfr_threshold <= MFR_e and (mfr_max is None or MFR_e <= mfr_max) [Hz],
+    both ends inclusive. With mfr_max None it is MFR_e >= mfr_threshold,
+    the expression used before Block 11."""
+    if mfr_max is None:
+        return mfr >= mfr_threshold
+    return mfr_threshold <= mfr <= mfr_max
 
 
 def load_cohort(manifest_path=DEFAULT_MANIFEST, require_sidecar=True):
@@ -206,6 +238,11 @@ def load_cohort(manifest_path=DEFAULT_MANIFEST, require_sidecar=True):
                 raise RasterDataError(
                     "well %s: its record has %s = %r, the manifest %r"
                     % (culture, k, meta.get(k), prep.get(k)))
+        # [Block 11] the optional upper threshold: absent in both, or equal
+        if not _same_optional(meta.get("mfr_max"), prep.get("mfr_max")):
+            raise RasterDataError(
+                "well %s: its record has mfr_max = %r, the manifest %r"
+                % (culture, meta.get("mfr_max"), prep.get("mfr_max")))
         src = meta.get("source_folder")
         if not src:
             raise RasterDataError("well %s: traces_meta.json names no "
@@ -243,7 +280,8 @@ def load_cohort(manifest_path=DEFAULT_MANIFEST, require_sidecar=True):
         manifest_path=manifest_path, manifest_digest=str(doc["_digest"]),
         classes=classes, fs_raw=float(prep["fs_raw"]),
         index_base=int(prep["index_base"]), grid_width=int(prep["grid_width"]),
-        mfr_threshold=float(prep["mfr_threshold"]), wells=tuple(wells))
+        mfr_threshold=float(prep["mfr_threshold"]), wells=tuple(wells),
+        mfr_max=(None if prep.get("mfr_max") is None else float(prep["mfr_max"])))
 
 
 # --------------------------------------------------------------------------- #
@@ -374,7 +412,8 @@ class SpikeTable:
     non-decreasing, ties in ascending electrode. present lists the
     electrodes that have a raster file (ascending), n_spikes their spike
     counts over the whole recording, and active_mask marks those with
-    MFR = n_spikes / T_rec >= mfr_threshold, evaluated by the extractor's
+    MFR = n_spikes / T_rec >= mfr_threshold (and, when mfr_max is set,
+    MFR <= mfr_max [Hz], Block 11), evaluated by the extractor's
     mean_firing_rates when the cache was built.
     """
 
@@ -392,6 +431,7 @@ class SpikeTable:
     grid_width: int
     mfr_threshold: float
     meta: Dict[str, object] = field(default_factory=dict)
+    mfr_max: Optional[float] = None         # [Block 11] theta_hi [Hz] or None
 
     @property
     def T_rec(self) -> float:
@@ -432,8 +472,9 @@ def build_spike_table(well: WellRecord, cohort: CohortInfo) -> SpikeTable:
     present = np.asarray(idx, dtype=np.int32)
     n_spikes = np.asarray([inv.spikes[k].size for k in idx], dtype=np.int64)
     mfrs = mean_firing_rates(inv, inv.T_rec)
-    active_mask = np.asarray([mfrs[k] >= cohort.mfr_threshold for k in idx],
-                             dtype=bool)
+    mfr_max = getattr(cohort, "mfr_max", None)
+    active_mask = np.asarray([_is_active(mfrs[k], cohort.mfr_threshold, mfr_max)
+                              for k in idx], dtype=bool)
     total = int(n_spikes.sum())
     if total:
         sample = np.concatenate([inv.spikes[k] for k in idx]).astype(np.int64)
@@ -451,6 +492,7 @@ def build_spike_table(well: WellRecord, cohort: CohortInfo) -> SpikeTable:
         fs_raw=float(cohort.fs_raw), index_base=int(cohort.index_base),
         grid_width=int(cohort.grid_width),
         mfr_threshold=float(cohort.mfr_threshold),
+        mfr_max=(None if mfr_max is None else float(mfr_max)),
         meta={"source_folder": well.source_folder,
               "manifest_path": cohort.manifest_path,
               "manifest_digest": cohort.manifest_digest,
@@ -466,9 +508,10 @@ def check_against_record(table: SpikeTable, well: WellRecord) -> None:
 
     Three checks against the well's traces_meta.json: the raster length,
     the number of present electrodes, and the sub-threshold set (present
-    and MFR < mfr_threshold) equal to the recorded discarded list, element
-    for element. The last one is what makes the raster's rows (D-027) the
-    extractor's valid set V.
+    and MFR < mfr_threshold; since Block 11, every present electrode outside
+    the valid set, so also MFR > mfr_max when set) equal to the recorded
+    discarded list, element for element. The last one is what makes the
+    raster's rows (D-027) the extractor's valid set V.
     """
     problems = []
     if table.n_samples != well.n_samples_raw:
@@ -499,6 +542,10 @@ def save_cache(table: SpikeTable, path: str) -> str:
     """Write the cache atomically (temp file, then rename)."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
+    # [Block 11] mfr_max is stored only when set, so a cache without it has
+    # the keys of before.
+    extra = ({} if table.mfr_max is None
+             else {"mfr_max": np.float64(table.mfr_max)})
     with open(tmp, "wb") as fh:
         np.savez_compressed(
             fh, cache_version=np.int64(CACHE_VERSION),
@@ -510,7 +557,7 @@ def save_cache(table: SpikeTable, path: str) -> str:
             mfr_threshold=np.float64(table.mfr_threshold),
             culture=np.array(table.culture), class_name=np.array(table.class_name),
             batch=np.array(table.batch),
-            meta_json=np.array(json.dumps(table.meta, sort_keys=True)))
+            meta_json=np.array(json.dumps(table.meta, sort_keys=True)), **extra)
     os.replace(tmp, path)
     return path
 
@@ -535,7 +582,8 @@ def load_cache(path: str) -> SpikeTable:
             n_samples=int(z["n_samples"]), fs_raw=float(z["fs_raw"]),
             index_base=int(z["index_base"]), grid_width=int(z["grid_width"]),
             mfr_threshold=float(z["mfr_threshold"]),
-            meta=json.loads(str(z["meta_json"])))
+            meta=json.loads(str(z["meta_json"])),
+            mfr_max=(float(z["mfr_max"]) if "mfr_max" in z.files else None))
 
 
 def cache_is_current(path: str, well: WellRecord, cohort: CohortInfo) -> Tuple[bool, str]:
@@ -555,6 +603,7 @@ def cache_is_current(path: str, well: WellRecord, cohort: CohortInfo) -> Tuple[b
         ("index_base", t.index_base, cohort.index_base),
         ("grid_width", t.grid_width, cohort.grid_width),
         ("mfr_threshold", t.mfr_threshold, cohort.mfr_threshold),
+        ("mfr_max", t.mfr_max, getattr(cohort, "mfr_max", None)),
         ("n_samples", t.n_samples, well.n_samples_raw),
     )
     for name, have, want in checks:
@@ -687,10 +736,15 @@ def fmt_window(t0: float, t1: float) -> str:
 # --------------------------------------------------------------------------- #
 def common_preprocessing(tables: Sequence[SpikeTable]) -> Dict[str, object]:
     """fs_raw, index_base, grid_width, mfr_threshold shared by all tables;
-    raises if two wells disagree (they would come from different manifests)."""
+    raises if two wells disagree (they would come from different manifests).
+
+    [Block 11] mfr_max is carried too when any table holds it (all must then
+    hold the same value); without it the dict is the one of before."""
     if not tables:
         raise RasterDataError("no well to draw")
     keys = ("fs_raw", "index_base", "grid_width", "mfr_threshold")
+    if any(getattr(t, "mfr_max", None) is not None for t in tables):
+        keys = keys + ("mfr_max",)
     ref = {k: getattr(tables[0], k) for k in keys}
     for t in tables[1:]:
         for k in keys:
@@ -707,6 +761,14 @@ def figure_sidecar(tables: Sequence[SpikeTable], views_by_class: Dict[str, list]
                    header: Dict[str, str], how: str) -> Dict[str, object]:
     """The JSON written beside every figure: window, rules, wells, provenance."""
     prep = common_preprocessing(tables)
+    rows_rule = ("active electrodes: MFR over the whole recording >= mfr_threshold; "
+                 "ascending linear index = row-major order on the extractor's grid "
+                 "mapping with index_base; grid row 0 at the top (D-027)")
+    if prep.get("mfr_max") is not None:                  # [Block 11]
+        rows_rule = ("active electrodes: mfr_threshold <= MFR over the whole "
+                     "recording <= mfr_max; ascending linear index = row-major "
+                     "order on the extractor's grid mapping with index_base; "
+                     "grid row 0 at the top (D-027)")
     by_table = {t.culture: t for t in tables}
     by_row = {r["culture"]: r for r in rows}
     wells = []
@@ -726,9 +788,7 @@ def figure_sidecar(tables: Sequence[SpikeTable], views_by_class: Dict[str, list]
         "made_by": how,
         "window_s": [float(t0), float(t1)],
         "window_rule": "half-open [t0, t1); spike time = raw sample index / fs_raw (D-028)",
-        "rows": ("active electrodes: MFR over the whole recording >= mfr_threshold; "
-                 "ascending linear index = row-major order on the extractor's grid "
-                 "mapping with index_base; grid row 0 at the top (D-027)"),
+        "rows": rows_rule,
         "wells_rule": sorted({w["selected_by"] for w in wells if w["selected_by"]}),
         "decisions": {"wells": "D-026", "rows": "D-027", "window": "D-028",
                       "no_rate_panel": "D-029"},

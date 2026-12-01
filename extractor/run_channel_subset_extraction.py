@@ -11,7 +11,14 @@ Usage
         [--n-subsets 9] [--electrodes-per-subset 9] [--mfr-threshold 0.1] \
         [--fs-raw 10110.09] [--base 0] [--no-plots] \
         [--ptrain-format raster|sparse_peaks] [--ptrain-varname ptrain] \
-        [--ptrain-name-pattern REGEX]
+        [--ptrain-name-pattern REGEX] [--mfr-max HZ]
+
+    --mfr-max (2026-12-01, Block 11): the upper rate threshold theta_hi [Hz].
+    With MFR_e = N_e / T_rec over the whole recording, electrode e is valid
+    iff mfr_threshold <= MFR_e and (no --mfr-max, or MFR_e <= theta_hi), both
+    ends inclusive. Recorded under the key "mfr_max" in traces_meta.json and
+    in every archive ONLY when given; without it every output is exactly
+    what it was before.
 
 Output (in OUT)
 ---------------
@@ -84,7 +91,7 @@ def extraction_metadata(args, fs_ifr, argv=None):
     """
     w = float(args.w_size)
     g = float(args.gaussian_window)
-    return {
+    out = {
         "extractor_version": EXTRACTOR_VERSION,
         "w_size": w,                        # Delta_t [s]
         "gaussian_window": g,               # sigma_sm [s]
@@ -104,6 +111,13 @@ def extraction_metadata(args, fs_ifr, argv=None):
         "extractor_commit": _git_commit_of(__file__),
         "manifest_version": MANIFEST_VERSION,
     }
+    # [2026-12-01, Block 11] the upper rate threshold theta_hi [Hz], an
+    # OPTIONAL preprocessing field: recorded only when given, so an
+    # extraction without it writes the dict (and the files) of before.
+    mfr_max = getattr(args, "mfr_max", None)
+    if mfr_max is not None:
+        out["mfr_max"] = float(mfr_max)
+    return out
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -116,6 +130,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--n-subsets", type=int, default=9)
     p.add_argument("--electrodes-per-subset", type=int, default=9)
     p.add_argument("--mfr-threshold", type=float, default=0.1)
+    p.add_argument("--mfr-max", type=float, default=None,
+                   help="[Hz] upper rate threshold (inclusive): an electrode "
+                        "is valid iff mfr_threshold <= MFR_e <= mfr_max, "
+                        "MFR_e = N_e / T_rec; default none (no upper end)")
     p.add_argument("--fs-raw", type=float, default=DEFAULT_FS_RAW)
     p.add_argument("--base", type=int, default=0, choices=[0, 1])
     p.add_argument("--grid-width", type=int, default=48)
@@ -135,6 +153,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "the electrode's integer index")
     args = p.parse_args(argv)
     compile_name_pattern(args.ptrain_name_pattern)     # refuse a bad pattern before any I/O
+    if args.mfr_max is not None and not (np.isfinite(args.mfr_max)
+                                         and args.mfr_max >= args.mfr_threshold):
+        p.error("--mfr-max %r must be finite and >= --mfr-threshold %r"
+                % (args.mfr_max, args.mfr_threshold))
 
     traces, fs_ifr, diag = extract_channel_subsets(
         args.folder, mode=args.mode, n_subsets=args.n_subsets,
@@ -143,7 +165,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         grid_width=args.grid_width, w_size=args.w_size,
         gaussian_window=args.gaussian_window, return_diagnostics=True,
         ptrain_name_pattern=args.ptrain_name_pattern,
-        ptrain_varname=args.ptrain_varname, ptrain_format=args.ptrain_format)
+        ptrain_varname=args.ptrain_varname, ptrain_format=args.ptrain_format,
+        mfr_max=args.mfr_max)
 
     os.makedirs(args.out_dir, exist_ok=True)
 
@@ -216,8 +239,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print("mode=%s  X.shape=%s  row_meaning=%s  in_channels=%d  n_samples=%d  fs_ifr=%.3f"
           % (args.mode, X.shape, row_meaning, in_channels, n_samples, fs_ifr))
-    print("present=%d  discarded(<theta)=%d  centres=%s"
-          % (diag.n_present, discarded.size, centers.tolist()))
+    print("present=%d  discarded(%s)=%d  centres=%s"
+          % (diag.n_present,
+             "<theta" if args.mfr_max is None else "<theta or >mfr_max",
+             discarded.size, centers.tolist()))
     print("wrote", npz_path)
     return 0
 

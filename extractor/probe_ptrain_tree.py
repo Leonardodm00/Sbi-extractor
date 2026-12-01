@@ -54,6 +54,15 @@ roots and every well under a class root must have been probed. The last line
 is then "PROBE OK; CONFIG MATCHES ..." or "PROBE OK; CONFIG DIFFERS on: ...".
 Without --root the config's class roots are probed (no coverage check).
 
+--mfr-max (2026-12-01, Block 11; the cohort block's mfr_max, same
+precedence as mfr_threshold: the flag, else the config, else none): the
+upper rate threshold theta_hi [Hz]. A well's count of valid ("active")
+electrodes then uses the extractor's rule in full: with
+MFR_e = N_e / T_rec over the whole recording, e is valid iff
+mfr_threshold <= MFR_e and (mfr_max is none or MFR_e <= mfr_max), both ends
+inclusive. The value is printed and written to the JSON report only when
+set; without it the report is the one of before.
+
 Exit code: 0 when every well was read, the format is unambiguous (even if
 some wells fail the electrode count -- that is a finding, not an error) and,
 with --config, the config matches; 1 when a file could not be read or the
@@ -244,7 +253,11 @@ def decode_rowmajor(indices, width, base):
 # one well
 # --------------------------------------------------------------------------- #
 def probe_well(dirpath, mats, fs_raw, mfr_threshold, n_subsets, e_per_subset,
-               expect_t_rec, max_files):
+               expect_t_rec, max_files, mfr_max=None):
+    """One well's census. mfr_threshold = theta_lo [Hz]; mfr_max = theta_hi
+    [Hz] or None (Block 11): an electrode counts as active (valid) iff
+    theta_lo <= MFR_e and (theta_hi is None or MFR_e <= theta_hi),
+    MFR_e = N_e / T_rec over the whole recording [Hz]."""
     w = {"well": os.path.basename(dirpath), "path": dirpath,
          "n_files": len(mats), "files_probed": 0, "errors": [],
          "names": parse_names(mats), "variables": {}, "train_varname": None,
@@ -339,7 +352,11 @@ def probe_well(dirpath, mats, fs_raw, mfr_threshold, n_subsets, e_per_subset,
     if w["T_rec_s"] and w["spike_counts"]:
         t = float(w["T_rec_s"])
         w["mfr_hz"] = {str(k): c / t for k, c in sorted(w["spike_counts"].items())}
-        valid = [(k, c / t) for k, c in w["spike_counts"].items() if c / t >= mfr_threshold]
+        if mfr_max is None:
+            valid = [(k, c / t) for k, c in w["spike_counts"].items() if c / t >= mfr_threshold]
+        else:
+            valid = [(k, c / t) for k, c in w["spike_counts"].items()
+                     if mfr_threshold <= c / t <= mfr_max]
         w["n_active"] = len(valid)
         w["verdict"] = "ok" if len(valid) >= w["needed"] else "too_few_active"
         order = sorted(valid, key=lambda kv: (-kv[1], kv[0]))
@@ -380,8 +397,13 @@ def suggest(wells, fs_raw, chosen_patterns):
 def print_report(doc):
     print("=" * 100)
     print("ptrain tree probe: %s" % ", ".join(doc["root"]))
-    print("fs_raw %.10g Hz  mfr_threshold %.10g Hz  needed %d active electrode(s) per well"
-          % (doc["fs_raw"], doc["mfr_threshold"], doc["needed"]))
+    if doc.get("mfr_max") is None:
+        print("fs_raw %.10g Hz  mfr_threshold %.10g Hz  needed %d active electrode(s) per well"
+              % (doc["fs_raw"], doc["mfr_threshold"], doc["needed"]))
+    else:
+        print("fs_raw %.10g Hz  mfr_threshold %.10g Hz  mfr_max %.10g Hz  needed %d "
+              "active electrode(s) per well"
+              % (doc["fs_raw"], doc["mfr_threshold"], doc["mfr_max"], doc["needed"]))
     print("=" * 100)
     print("%-44s %5s %6s %-12s %-11s %8s %5s %6s %-15s" % (
         "well", "files", "n_idx", "storage", "variable", "T_rec_s", "pos?", "active", "verdict"))
@@ -511,6 +533,9 @@ def main(argv=None):
                     help="raw rate [Hz]; default: the config's, else 10000")
     ap.add_argument("--mfr-threshold", type=float, default=None,
                     help="[Hz]; default: the config's, else 0.1")
+    ap.add_argument("--mfr-max", type=float, default=None,
+                    help="[Hz] upper rate threshold, inclusive; default: the "
+                         "config's mfr_max, else none")
     ap.add_argument("--n-subsets", type=int, default=None,
                     help="default: the config's, else 9")
     ap.add_argument("--electrodes-per-subset", type=int, default=None,
@@ -551,11 +576,21 @@ def main(argv=None):
     n_sub, src_c = pick(a.n_subsets, "n_subsets", 9)
     e_per, src_e = pick(a.electrodes_per_subset, "electrodes_per_subset", 1)
     well_glob, src_g = pick(a.well_glob, "well_glob", "ptrain_*")
+    mfr_max, src_max = pick(a.mfr_max, "mfr_max", None)
     fs_raw, mfr_thr, n_sub, e_per = float(fs_raw), float(mfr_thr), int(n_sub), int(e_per)
 
     if fs_raw <= 0 or n_sub < 1 or e_per < 1 or mfr_thr < 0:
         print("ABORT: fs_raw > 0, n_subsets >= 1, electrodes_per_subset >= 1, mfr_threshold >= 0")
         return 2
+    if mfr_max is not None:
+        try:
+            mfr_max = float(mfr_max)
+        except (TypeError, ValueError):
+            mfr_max = float("nan")
+        if not (np.isfinite(mfr_max) and mfr_max >= mfr_thr):
+            print("ABORT: mfr_max must be finite and >= mfr_threshold (%r, %r)"
+                  % (mfr_max, mfr_thr))
+            return 2
 
     roots_given = bool(a.root)
     if roots_given:
@@ -589,7 +624,8 @@ def main(argv=None):
     results = []
     for dirpath, mats in wells:
         results.append(probe_well(dirpath, mats, fs_raw, mfr_thr, n_sub, e_per,
-                                  a.expect_t_rec, a.max_files_per_well))
+                                  a.expect_t_rec, a.max_files_per_well,
+                                  mfr_max=mfr_max))
 
     seen = {}
     for w in results:
@@ -624,6 +660,9 @@ def main(argv=None):
            "empty_well_dirs": empty, "variables_seen": seen,
            "wells": results, "verdict_counts": counts, "suggested": sug,
            "status": status, "config_check": check}
+    if mfr_max is not None:                 # [Block 11] written only when set
+        doc["mfr_max"] = mfr_max
+        doc["sources"]["mfr_max"] = src_max
     outp = a.out_json
     parent = os.path.dirname(os.path.abspath(outp))
     os.makedirs(parent, exist_ok=True)

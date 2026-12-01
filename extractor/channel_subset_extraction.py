@@ -685,8 +685,12 @@ def nearest_valid(centre: int, candidates, k: int,
 #
 # Algorithm (handoff Section 4, locked):
 #   Symbols: C = n_subsets (output channels); E = electrodes_per_subset
-#   (1 centre + (E-1) neighbours); theta = MFR threshold.
-#   1. Valid set V = { e : MFR_e >= theta }; the rest are discarded (kept for viz).
+#   (1 centre + (E-1) neighbours); theta = MFR threshold (theta_lo);
+#   theta_hi = mfr_max, the upper rate threshold or None [2026-12-01,
+#   Block 11; D-214, D-225].
+#   1. Valid set V = { e : theta <= MFR_e and (theta_hi is None or
+#      MFR_e <= theta_hi) }, both ends inclusive; the rest are discarded
+#      (kept for viz). theta_hi None is the rule as it was.
 #   2. Rank V by MFR descending; ties -> lower linear index first (determinism).
 #   3. Greedy disjoint partition:
 #        assigned = {}. Iterate candidates e in rank order:
@@ -784,8 +788,18 @@ def partition_subregions(
     n_subsets: int = 9,
     electrodes_per_subset: int = 9,
     mfr_threshold: float = 0.1,
+    mfr_max=None,
 ) -> Tuple[List[Subregion], List[int]]:
     """Greedy disjoint partition of the valid electrodes into C subregions.
+
+    The rule (Block 11, 2026-12-01). With MFR_e = N_e / T_rec [Hz] (N_e the
+    spike count of electrode e over the whole recording of T_rec seconds, as
+    mean_firing_rates computes it), theta_lo = mfr_threshold [Hz] and
+    theta_hi = mfr_max [Hz] or None, electrode e is VALID iff
+        theta_lo <= MFR_e  and  (theta_hi is None or MFR_e <= theta_hi),
+    both ends inclusive. Everything downstream of the valid set V (the
+    ranking, the greedy partition) is unchanged; mfr_max None is the rule
+    as it was before Block 11.
 
     Parameters
     ----------
@@ -800,6 +814,9 @@ def partition_subregions(
         E, electrodes per subregion (1 centre + (E-1) neighbours). Default 9.
     mfr_threshold : float, optional
         theta, minimum MFR [Hz] to be a valid electrode. Default 0.1.
+    mfr_max : float or None, optional
+        theta_hi, maximum MFR [Hz] to be a valid electrode (inclusive), or
+        None for no upper threshold. Default None.
 
     Returns
     -------
@@ -807,7 +824,8 @@ def partition_subregions(
         Exactly C subregions, ordered by centre MFR descending (channel 0 =
         hottest), ties by lower centre index.
     discarded : list[int]
-        Sorted linear indices of electrodes with MFR_e < theta (kept for viz).
+        Sorted linear indices of every electrode that is not valid: MFR_e <
+        theta, or MFR_e > theta_hi when theta_hi is set (kept for viz).
 
     Raises
     ------
@@ -826,9 +844,23 @@ def partition_subregions(
     if E < 1:
         raise ValueError("electrodes_per_subset must be >= 1, got %r" % (E,))
 
-    # Step 1: valid set V and discarded set.
-    valid = [e for e in mfrs if mfrs[e] >= theta]
-    discarded = sorted(e for e in mfrs if mfrs[e] < theta)
+    # Step 1: valid set V and discarded set. With mfr_max None this is,
+    # expression for expression, the rule before Block 11.
+    if mfr_max is None:
+        valid = [e for e in mfrs if mfrs[e] >= theta]
+        discarded = sorted(e for e in mfrs if mfrs[e] < theta)
+        n_above = 0
+    else:
+        theta_hi = float(mfr_max)
+        valid = [e for e in mfrs if theta <= mfrs[e] <= theta_hi]
+        discarded = sorted(e for e in mfrs
+                           if not (theta <= mfrs[e] <= theta_hi))
+        n_above = sum(1 for e in mfrs if mfrs[e] > theta_hi)
+    # Appended to an InsufficientElectrodesError message only when the upper
+    # threshold left electrodes out (so the message is unchanged otherwise).
+    above_note = ("" if n_above == 0 else
+                  " %d electrode(s) were left out above mfr_max=%.10g Hz."
+                  % (n_above, float(mfr_max)))
 
     missing = [e for e in valid if e not in coords]
     if missing:
@@ -856,6 +888,7 @@ def partition_subregions(
                 "only %d unassigned valid neighbour(s) available, need %d. "
                 "|V|=%d, required C*E=%d."
                 % (len(subregions), E, e, len(neighbours), E - 1, len(valid), C * E)
+                + above_note
             )
         members = (e,) + tuple(neighbours)
         assigned.update(members)
@@ -873,6 +906,7 @@ def partition_subregions(
             "formed only %d of %d requested subregions (size E=%d) from |V|=%d "
             "valid electrodes; required C*E=%d."
             % (len(subregions), C, E, len(valid), C * E)
+            + above_note
         )
 
     # Step 5: channel ordering by centre MFR (desc), ties by lower centre index.
@@ -1111,7 +1145,7 @@ class ExtractionDiagnostics:
     fs_ifr: float
     n_present: int                          # electrodes present in the folder
     subregions: Tuple[Subregion, ...]       # () for whole_culture
-    discarded: Tuple[int, ...]              # sub-theta electrodes; () for whole_culture
+    discarded: Tuple[int, ...]              # electrodes outside the valid set (sub-theta, or above mfr_max when set); () for whole_culture
     coords: Dict[int, Tuple[int, int]]      # present electrode -> (row, col); {} for whole_culture
     mfrs: Dict[int, float]                  # present electrode -> MFR [Hz]; {} for whole_culture
     index_base: int
@@ -1135,6 +1169,7 @@ def extract_channel_subsets(
     ptrain_name_pattern=None,
     ptrain_varname: str = PTRAIN_VARNAME,
     ptrain_format: str = DEFAULT_PTRAIN_FORMAT,
+    mfr_max=None,
 ):
     """Extract IFR traces from a folder of per-electrode spike-train files.
 
@@ -1161,6 +1196,12 @@ def extract_channel_subsets(
         [2026-10-01] How the files are named and stored (the cohort block's
         fields of the same name; see load_ptrain_file). The defaults are the
         pre-2026-10-01 behaviour.
+    mfr_max : float or None
+        [2026-12-01, Block 11] theta_hi [Hz], the upper rate threshold of the
+        partition modes, passed to partition_subregions (valid iff
+        mfr_threshold <= MFR_e <= mfr_max, MFR_e = N_e / T_rec over the whole
+        recording); None (default) is the rule before Block 11. Ignored for
+        whole_culture, like mfr_threshold.
 
     Returns
     -------
@@ -1207,7 +1248,8 @@ def extract_channel_subsets(
     mfrs = mean_firing_rates(inv, inv.T_rec)
     subs, discarded = partition_subregions(
         coords, mfrs, n_subsets=n_subsets,
-        electrodes_per_subset=electrodes_per_subset, mfr_threshold=mfr_threshold)
+        electrodes_per_subset=electrodes_per_subset, mfr_threshold=mfr_threshold,
+        mfr_max=mfr_max)
 
     if mode == "multichannel":
         mc, fs_ifr = subregion_ifrs(inv, subs, w_size, gaussian_window)
