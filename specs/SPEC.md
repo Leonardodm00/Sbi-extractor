@@ -1738,6 +1738,125 @@ rule's reading of the files from the ANN project's reply of 2026-11-17
   tasks reported in Block 6.2's format; a positive integer is a JSON integer
   >= 1; the scan carries a `# Custom:` note. Not run on davinci.
 
+### Block 11: the upper rate threshold `mfr_max` on the real arm (added 2026-12-01; SBI D-214, D-225, D-227, D-226; wave P of the tool's plan)
+
+The user's decision D-214 ("Upper rate threshold. Make it enter also the model extraction"), with the rule
+confirmed in D-225 and its reach on simulated data settled in D-227 (as D-005: applied on the real arm,
+recorded and never applied on the simulated arm). The tool's own extraction already applies it
+(`sbitool/windows.py` `subregions`, the tool's block 63, key `mfr_max_hz`); this block brings the same rule to
+this repository's real extraction, so that a model and the recordings it is applied to are cut by one rule.
+
+- Rule. For a well recorded for T_rec seconds, let N_e be the number of spikes of electrode e over the whole
+  recording and MFR_e = N_e / T_rec [Hz]. With theta_lo = `mfr_threshold` [Hz] and theta_hi = `mfr_max` [Hz]
+  or none, electrode e is VALID iff theta_lo <= MFR_e and (theta_hi is none or MFR_e <= theta_hi): both ends
+  inclusive. Everything downstream of the valid set (the ranking by (MFR_e descending, index ascending), the
+  greedy disjoint partition into C = `n_subsets` subregions of E = `electrodes_per_subset`, the pooled trace)
+  is unchanged. `mfr_max` none is today's rule exactly.
+- Compatibility (the constraint every item below serves). A cohort whose `mfr_max` is none produces, byte for
+  byte, what it produces at `0ff531d`: the same `extraction_flags.sh` line, the same fragment
+  (`traces_meta.json`), the same archive keys, the same cohort manifest and digest; and every archive and
+  manifest written before this block stays valid against such a cohort. So `mfr_max` is an OPTIONAL
+  preprocessing field: it is written only where it is set, and an absent key means none.
+- Modules and interface:
+  - `hpc/dsn/cohort.py` of Simulation-Based-Inference, branch `sci/pipeline` (that repository's SPEC, Block 77):
+    `CohortConfig.mfr_max: Optional[float] = None`; `__post_init__` refuses a value that is not none and is
+    below `mfr_threshold` or not finite (`ValueError`, naming both values).
+  - `cohort_config.py`: `OPTIONAL_PREPROCESSING_FIELDS = ("mfr_max",)`; `PREPROCESSING_FIELDS` unchanged;
+    `preprocessing_dict(cohort)` holds `"mfr_max": float` only when the cohort's is not none;
+    `build_extra_flags(cohort)` appends ` --mfr-max %.10g` only then. Against a `CohortConfig` class that has no
+    `mfr_max` field (an older DSN tree) the value is none (`getattr(cohort, "mfr_max", None)`).
+  - `extractor/channel_subset_extraction.py`: `partition_subregions(coords, mfrs, n_subsets=9,
+    electrodes_per_subset=9, mfr_threshold=0.1, mfr_max=None)` applies the rule; its second return value,
+    `discarded`, is the sorted indices of every electrode that is not valid (below theta_lo or above theta_hi);
+    the functions that call it take and pass `mfr_max=None` likewise. `InsufficientElectrodesError`'s message
+    counts the electrodes left out above theta_hi when there are any.
+  - `extractor/run_channel_subset_extraction.py`: `--mfr-max` (float, default none); recorded in the fragment
+    and the archive under the key `mfr_max` only when given.
+  - `extractor/probe_ptrain_tree.py`: `--mfr-max` and the cohort block's `mfr_max` (same precedence as
+    `mfr_threshold`); its count of valid electrodes per well uses the rule; printed and written when set.
+  - `cohort_manifest.py`: the manifest's `preprocessing` holds `mfr_max` only when the cohort's is set; the
+    fragments must agree with the plan and with each other on it (absent = none; a mismatch raises
+    `ManifestError` as for any gating field); `assert_archive_matches_manifest` compares it the same way (an
+    archive without the key against a manifest with it, or the reverse, is a mismatch and raises);
+    the manifest's lists of field roles name it (`GATING_REAL`-like role on the real arm, recorded on the
+    simulated arm) only when it is held. `sim_preprocessing_from_manifest(manifest)` returns it in its
+    `recorded` dict when the manifest holds it (D-227: recorded, never applied). `MANIFEST_VERSION` stays 1.
+  - `raster/raster_data.py`: the active set V of a well is the valid set of the rule above when the manifest
+    holds `mfr_max` (today: MFR_e >= `mfr_threshold`); the common-preprocessing check carries `mfr_max` when
+    held. (The figure's title text is `raster/raster_plot.py`'s and is not changed by this block: reported
+    as NOT DONE.)
+- Not changed, and why: the simulated arm applies nothing (D-227); `hpc/gate_run.py`'s `--min_rate` on
+  `sci/pipeline` is a selection of simulated rows, which D-227 leaves undecided; `real_cohort_filter.py` reads
+  no rate.
+- Validation (a new suite `smoke_test_mfr_max.py`, synthetic data, seeded; each check prints one line):
+  - T11a the rule: on a seeded set of (coords, mfrs), `partition_subregions(..., mfr_max=h)` equals
+    `partition_subregions` called without `mfr_max` on the mfrs restricted to MFR_e <= h (same subregions, in
+    order), `discarded` is exactly the complement of the valid set, an electrode with MFR_e == h is valid and
+    one with MFR_e == theta_lo is valid; `mfr_max=None` equals the call without the argument.
+  - T11b byte identity without it: for a cohort with `mfr_max` none, `build_extra_flags`, `preprocessing_dict`,
+    a fragment, an archive's key set and a built manifest (its bytes and digest) equal those made by the code
+    at `0ff531d` (taken with `git show 0ff531d:<file>` into a temporary folder, or by fixed expected strings
+    for the flags line of the tracked `extraction_flags.sh`).
+  - T11c with it: the flags line ends with ` --mfr-max <value>`; the fragment, the archive and the manifest
+    hold `mfr_max`; a full run of the real extraction on a synthetic well with one electrode above theta_hi
+    leaves that electrode out of every subregion and lists it in `discarded`.
+  - T11d gating: an archive without `mfr_max` against a manifest with it, the reverse, and two different
+    values each raise; equal values pass; two fragments that differ on it refuse the manifest.
+  - T11e the simulated arm: `sim_preprocessing_from_manifest` returns `mfr_max` in `recorded` when held, the
+    same four values as before otherwise, and no function of the simulated export changes a trace with it
+    (the row built with and without the key in the manifest is identical).
+  - T11f the cohort class: none is accepted; a value below `mfr_threshold`, NaN and inf are refused.
+  - The existing suites (`smoke_test_cohort_manifest.py`, `smoke_test_real_source.py`,
+    `smoke_test_real_cohort_filter.py`, `smoke_test_sbi_export.py`, `smoke_test_trim.py`, the raster's and the
+    extractor's own) pass unchanged.
+- Depends on: Blocks 1 to 5 of this file; Simulation-Based-Inference `sci/pipeline` Block 77.
+- Status: drafted (interface 2026-12-01; wave P, block P1).
+
+### Block 12: the banks' sidecars record the extraction (added 2026-12-01; SBI D-227, D-226; wave P of the tool's plan)
+
+The tool's export (`sbitool/export.py`, the tool's block 61) compares a model's extraction with the bank it
+was trained on wherever the bank's sidecar holds `provenance.extraction`; no bank records it yet. This block
+writes it. `provenance` is outside the contract digest (`latent_bank.build_sidecar`'s `extra`), so no
+digest, no plan and no row changes.
+
+- Interface. Every shard's sidecar written by the two modules below holds
+  `provenance["extraction"] = {"gaussian_window_s": float, "mfr_threshold_hz": float, "mfr_max_hz": float or
+  null, "rate_rule": str}`:
+  - `gaussian_window_s` [s]: the smoothing width sigma_sm the rows were built with (the plan's
+    `window.sigma_sm` in `bank_export.py`; the cohort manifest's `preprocessing.gaussian_window` in
+    `bank_real.py`).
+  - `mfr_threshold_hz`, `mfr_max_hz` [Hz]: the cohort manifest's `preprocessing.mfr_threshold` and
+    `preprocessing.get("mfr_max")` (null when the manifest has no upper threshold, Block 11).
+  - `rate_rule`: `"applied"` in `bank_real.py` (the real arm's electrodes were selected by the two
+    thresholds), `"recorded, not applied"` in `bank_export.py` (D-227, D-005). These two strings are the
+    tool's constants and are compared literally.
+- Modules: `export_windows/bank_real.py` (the manifest is already read there);
+  `export_windows/bank_export.py` (reads the cohort manifest named by the plan's `inputs.cohort_manifest`,
+  whose sha256 the export already checks against the plan, once per task, for the two thresholds; the
+  smoothing width is the plan's own value and must equal the manifest's `gaussian_window`, else the export
+  refuses as for any input that does not match the plan).
+- Not changed: the plan's bytes and schema, the contract fields and digests, the rows, the markers. A bank
+  written before this block has no `provenance.extraction`, which the tool reads as "not compared".
+  `hpc/joint/stage1/build_latent_bank.py` on `sci/pipeline` (the bench bank) is NOT changed: its rows come
+  from a latent generator with no electrodes, no rate rule and no smoothing of spikes, so it has no
+  extraction to record [orchestrator, 2026-12-01; the tool's plan had listed it].
+- Validation (a new suite `export_windows/smoke_test_bank_extraction_provenance.py`, on the fixtures of
+  `bank_plan_fixture.py`):
+  - T12a a simulated bank's every sidecar holds the four keys with the plan's sigma_sm, the manifest's
+    thresholds and `"recorded, not applied"`; with a manifest that has `mfr_max`, `mfr_max_hz` is that value,
+    without, null.
+  - T12b the real bank's sidecar likewise with `"applied"`.
+  - T12c nothing else moved: for the same fixture the contract digest, the arrays and every other
+    provenance key of each shard equal those written by the code at `0ff531d` (host and time aside).
+  - T12d the tool reads it: `sbitool.export.compare_with_bank` (branch `sci/tool`, if importable in the
+    session: `PYTHONPATH` to a checkout; SKIP with the reason otherwise) on a configuration equal to the
+    sidecar gives "equal" on the three values for the real bank and "not compared" on the two rates for the
+    simulated one.
+  - `smoke_test_bank_export.py`, `smoke_test_bank_plan.py`, `smoke_test_cohort_map.py`,
+    `smoke_test_partial_topologies.py` pass unchanged.
+- Depends on: Blocks 7, 8; Block 11 only through the manifest key `mfr_max` (read with `.get`).
+- Status: drafted (interface 2026-12-01; wave P, block P2).
+
 ## 6. Pipeline entry points
 
 Setup in a fresh environment (cloud sandbox or laptop):
