@@ -35,6 +35,17 @@ Row arrays (the closed set of latent_bank.ROW_ARRAYS):
   contaminated    (n,)   bool     False
 Every id is bank-global, so concat_shards needs no offsets (USAGE 3.2, F-at).
 
+The extraction (Block 12; SBI D-227, D-226). Every shard's sidecar holds, in
+its provenance (outside the contract digest), provenance["extraction"] =
+{"gaussian_window_s": the plan's window.sigma_sm [s], "mfr_threshold_hz": the
+cohort manifest's preprocessing.mfr_threshold [Hz], "mfr_max_hz": its
+preprocessing.get("mfr_max") [Hz] or null, "rate_rule": "recorded, not
+applied"} (D-005: the simulated arm records the rate thresholds and never
+applies them). The manifest is the plan's inputs.cohort_manifest, read once
+per task after its sha256 is checked against the plan; a plan whose sigma_sm
+is not the manifest's gaussian_window is refused, as any input that does not
+match the plan.
+
 HPC note (hpc-python-compat): pure ASCII, LF only; python 3.11 on the cluster.
 """
 from __future__ import annotations
@@ -56,11 +67,15 @@ if HERE not in sys.path:
 import bank_plan_load as LOAD           # noqa: E402  (puts the repo root on sys.path)
 import bank_plan_model as MODEL         # noqa: E402
 import bank_row as ROW                  # noqa: E402
+import cohort_manifest as CM            # noqa: E402  (the repo root, put on sys.path by LOAD)
 import dsn_tree                         # noqa: E402
 import sbi_labels as SL                 # noqa: E402
 
 SCALE_CONVENTION = "per_electrode_mean"
 EXPORT_VERSION = 1
+# provenance["extraction"]["rate_rule"] (Block 12): the tool's constants, compared literally
+RATE_APPLIED = "applied"                        # the real arm (bank_real.py)
+RATE_NOT_APPLIED = "recorded, not applied"      # the simulated arm (D-227, D-005)
 
 
 class ExportError(RuntimeError):
@@ -127,6 +142,41 @@ def contract_kwargs(plan, nu_components) -> Dict:
                                  "realisation_id": "the simulation's seed_run (D-072)"},
             "gap_spec": {"kind": "none"},
             "generator_sha256": inp["record_sha256"], "theta_withheld": False, "arm": "S"}
+
+
+def extraction_provenance(manifest, gaussian_window_s, rate_rule) -> Dict:
+    """provenance["extraction"] (Block 12): the smoothing width the rows were
+    built with [s], the cohort manifest's rate thresholds [Hz] (mfr_max null
+    when the manifest has none, Block 11), and the rate rule (RATE_APPLIED or
+    RATE_NOT_APPLIED). `manifest`: cohort_manifest.read_manifest's dict."""
+    if rate_rule not in (RATE_APPLIED, RATE_NOT_APPLIED):
+        raise ValueError("rate_rule %r is neither %r nor %r"
+                         % (rate_rule, RATE_APPLIED, RATE_NOT_APPLIED))
+    p = manifest["preprocessing"]
+    hi = p.get("mfr_max")
+    return {"gaussian_window_s": float(gaussian_window_s),
+            "mfr_threshold_hz": float(p["mfr_threshold"]),
+            "mfr_max_hz": None if hi is None else float(hi),
+            "rate_rule": rate_rule}
+
+
+def plan_extraction(plan) -> Dict:
+    """provenance["extraction"] of the simulated bank (Block 12), from the
+    plan's cohort manifest (inputs.cohort_manifest, whose sha256 _check_inputs
+    has compared with the plan's): ExportError if it cannot be read or if the
+    plan's window.sigma_sm is not its gaussian_window."""
+    path = plan["inputs"]["cohort_manifest"]
+    try:
+        man = CM.read_manifest(path)
+        _dt_m, sigma_m, _eps, _rec = CM.sim_preprocessing_from_manifest(man)
+        ext = extraction_provenance(man, plan["window"]["sigma_sm"], RATE_NOT_APPLIED)
+    except (CM.ManifestError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise ExportError("cohort_manifest %s: %s" % (path, exc))
+    if ext["gaussian_window_s"] != float(sigma_m):
+        raise ExportError("the plan's window.sigma_sm %r s is not the cohort manifest's "
+                          "gaussian_window %r s (%s); re-plan"
+                          % (ext["gaussian_window_s"], float(sigma_m), path))
+    return ext
 
 
 def _check_inputs(plan):
@@ -221,6 +271,7 @@ def export_task(plan, index, bank_root, log=print) -> Dict:
                           "plan; give this plan another bank_root, or move that bank aside"
                           % (bank_root, ", ".join(o[:16] for o in others)))
     _check_inputs(plan)
+    extraction = plan_extraction(plan)          # Block 12: once per task
     t = plan["tasks"][index]
     win, lab = plan["window"], plan["label"]
     task = task_inputs(plan, index)
@@ -305,6 +356,7 @@ def export_task(plan, index, bank_root, log=print) -> Dict:
                      "on_box": t["on_box"], "shard_index": chunk["shard"],
                      "positions": [chunk["start"], chunk["stop"]], "read": n, "kept": m,
                      "dropped_floor": dropped, "export_version": EXPORT_VERSION,
+                     "extraction": dict(extraction),
                      "git": plan.get("git"), "host": socket.gethostname(),
                      "built": _dt.datetime.now().astimezone().isoformat(timespec="seconds")}
             sidecar = lb.build_sidecar(extra=extra, **kwargs)
