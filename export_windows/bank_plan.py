@@ -73,6 +73,20 @@ def build_parser():
     return p
 
 
+def _profile_dict(cfg):
+    """The profile as the plan records it. Block 13: the optional key `pooling` is written
+    only when it is not the default, so a "mean" profile gives the plan's earlier bytes."""
+    prof = dataclasses.asdict(cfg)
+    if prof.get("pooling") == "mean":
+        del prof["pooling"]
+    return prof
+
+
+def _pooling_entry(cfg):
+    """window.pooling, only for "normalised" (Block 13; the mfr_max pattern of Block 11)."""
+    return {"pooling": "normalised"} if cfg.pooling == "normalised" else {}
+
+
 def git_commit():
     try:
         out = subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"],
@@ -318,14 +332,14 @@ def run(args):
     plan = {
         "plan": "giulia_window_bank", "plan_version": PLAN_VERSION,
         "created": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "git": git_commit(), "profile": dataclasses.asdict(cfg),
+        "git": git_commit(), "profile": _profile_dict(cfg),
         "inputs": {"record": cfg.record_path, "record_sha256": inp.record_sha256,
                    "freeze": cfg.freeze_path, "freeze_sha256": inp.freeze_sha256,
                    "cohort_manifest": cfg.cohort_manifest_path,
                    "cohort_manifest_sha256": inp.manifest_sha256, "sim_dir": cfg.sim_dir},
         "window": {"T": cfg.t_win_s, "dt": inp.dt, "sigma_sm": inp.sigma_sm, "W": W,
                    "fs": 1.0 / inp.dt, "n_e": cfg.n_e, "floor_hz": cfg.floor_hz,
-                   "floor_rtol": cfg.floor_rtol},
+                   "floor_rtol": cfg.floor_rtol, **_pooling_entry(cfg)},
         "contract": contract,
         "label": {"param_names": list(label.param_names), "coord": list(label.coord),
                   "units": list(label.units), "bounds_declared": label.bounds_declared.tolist(),

@@ -44,14 +44,27 @@ class RowError(ValueError):
     """One simulation that cannot become a row; the message names it."""
 
 
-def window_from_detections(det_t, det_ch, n_e, T, dt, sigma_sm) -> np.ndarray:
-    """x over [0, T): the per-electrode lists of the detections, pooled and smoothed."""
+POOLINGS = ("mean", "normalised")      # Block 13
+
+
+def window_from_detections(det_t, det_ch, n_e, T, dt, sigma_sm, pooling="mean") -> np.ndarray:
+    """x over [0, T): the per-electrode lists of the detections, pooled and smoothed.
+
+    pooling "mean": (N4), build_pooled_ifr (spikes per bin per electrode); "normalised":
+    (N5), build_normalised_ifr (each firing electrode over its own mean count; raises
+    ValueError when no electrode fired) -- Block 13.
+    """
+    if pooling not in POOLINGS:
+        raise RowError("pooling %r is neither of %r" % (pooling, POOLINGS))
     det_ch = np.asarray(det_ch, dtype=np.int64)
     if det_ch.size and (det_ch.min() < 0 or det_ch.max() >= n_e):
         raise RowError("det_ch outside [0, %d): min %d, max %d"
                        % (n_e, int(det_ch.min()), int(det_ch.max())))
     det_t = np.asarray(det_t, dtype=np.float64)
     per_e = [det_t[det_ch == e] for e in range(int(n_e))]
+    if pooling == "normalised":
+        return SO.build_normalised_ifr(per_e, n_electrodes=int(n_e), T=float(T), dt=float(dt),
+                                       sigma_sm=float(sigma_sm))
     return SO.build_pooled_ifr(per_e, n_electrodes=int(n_e), T=float(T), dt=float(dt),
                                sigma_sm=float(sigma_sm))
 
@@ -81,8 +94,12 @@ def to_unit_box(theta_a, bounds) -> Tuple[np.ndarray, int]:
 
 
 def build_row(det: Dict, spec_task, bounds, T, dt, sigma_sm, n_e, W,
-              floor_hz, floor_rtol, raw_topology=None) -> Dict:
+              floor_hz, floor_rtol, raw_topology=None, pooling="mean") -> Dict:
     """Everything one simulation contributes: x, r, kept, u (and its source theta_A).
+
+    pooling (Block 13, N6): x is the "mean" (N4) or "normalised" (N5) pooling; the rate and
+    so the floor and the marker's rate_hz are always those of the (N4) mean pooling, so a
+    "normalised" bank keeps the rows a "mean" bank keeps (no detection: rate 0, dropped).
 
     raw_topology: {axis: natural value} of the topology axes read from the raw
     iteration files (D-107), {} or None when the label has none; an axis the
@@ -95,10 +112,17 @@ def build_row(det: Dict, spec_task, bounds, T, dt, sigma_sm, n_e, W,
     if twice:
         raise RowError("raw_topology gives %r, which the detection file carries: one value, "
                        "one source" % (twice,))
-    x = window_from_detections(det["det_t"], det["det_ch"], n_e, T, dt, sigma_sm)
-    if x.shape != (int(W),):
-        raise RowError("the window has %d samples, W is %d (D-041)" % (x.shape[0], int(W)))
-    rate = mean_rate_hz(x, dt)
+    if pooling not in POOLINGS:
+        raise RowError("pooling %r is neither of %r" % (pooling, POOLINGS))
+    x_mean = window_from_detections(det["det_t"], det["det_ch"], n_e, T, dt, sigma_sm)
+    if x_mean.shape != (int(W),):
+        raise RowError("the window has %d samples, W is %d (D-041)" % (x_mean.shape[0], int(W)))
+    rate = mean_rate_hz(x_mean, dt)                       # (N6): always the mean pooling's
+    x = x_mean
+    if pooling == "normalised":
+        if rate > 0.0:                                    # rate 0 <=> n_F = 0: dropped by the floor
+            x = window_from_detections(det["det_t"], det["det_ch"], n_e, T, dt, sigma_sm,
+                                       pooling="normalised")
     topology = {"conn_prob": det["conn_prob"]}
     topology.update(raw_topology)
     try:

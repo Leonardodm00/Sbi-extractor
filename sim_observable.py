@@ -259,7 +259,40 @@ def build_normalised_ifr(spike_times_s, n_electrodes: int, T: float, dt: float,
     float64 arrays [s]. ValueError when no electrode fired.
 
     CONTRACT (Block 13): the signature is fixed."""
-    raise NotImplementedError
+    n_e = int(n_electrodes)
+    if n_e < 1:
+        raise ValueError("n_electrodes must be >= 1; got %r" % (n_electrodes,))
+    if sigma_sm < 0.0:
+        raise ValueError("sigma_sm must be >= 0; got %r" % (sigma_sm,))
+    if not np.isfinite(T) or T <= 0.0:
+        raise ValueError("T must be a finite positive duration [s]; got %r" % (T,))
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be a finite positive bin width [s]; got %r" % (dt,))
+    K = int(T / dt)
+    if K < 1:
+        raise ValueError(
+            "T / dt = %r floors to < 1 bin (T=%r, dt=%r)" % (T / dt, T, dt))
+    groups = [np.asarray(g, dtype=np.float64) for g in spike_times_s]
+    if len(groups) != n_e:
+        raise ValueError("expected %d per-electrode spike-time arrays, got %d"
+                         % (n_e, len(groups)))
+    for g in groups:
+        if g.size and not np.all(np.isfinite(g)):
+            raise ValueError("spike times contain NaN or Inf")
+    edges = np.arange(K + 1, dtype=np.float64) * float(dt)
+    acc = np.zeros(K, dtype=np.float64)
+    n_f = 0
+    for g in groups:
+        c = np.histogram(g, bins=edges)[0]               # (N1)
+        m = float(c.sum()) / K                           # (N3)
+        if m <= 0.0:
+            continue                                     # silent electrode: not in F
+        s, _fs = reference_compute_ifr_trace([g], T, dt, sigma_sm)   # (N2), one group
+        acc += np.asarray(s, dtype=np.float64) / m
+        n_f += 1
+    if n_f == 0:
+        raise ValueError("no electrode fired: the normalised pooling is undefined (n_F = 0)")
+    return (acc / n_f).astype(np.float32)                # (N5)
 
 
 def window_trace(x, window_length: int, stride: Optional[int] = None

@@ -21,6 +21,9 @@ PROFILE_DIR = os.path.join(HERE, "profiles")
 _HEX16 = re.compile(r"^[0-9a-f]{16}$")
 
 
+POOLINGS = ("mean", "normalised")       # Block 13
+
+
 class ConfigError(ValueError):
     """A profile that cannot configure a bank plan."""
 
@@ -57,6 +60,8 @@ class BankPlanConfig:
     bank_root: str                    # the planned shards' folder (D-046)
     real_bank_root: str               # the real arm's shard folder (D-046; B5.5)
     plan_out: str                     # bank_plan.json, gitignored (D-079)
+    # -- Block 13 (optional key; absent = "mean"): the window's pooling -------
+    pooling: str = "mean"             # "mean" (N4) or "normalised" (N5)
 
 
 _PATH_KEYS = ("record_path", "freeze_path", "cohort_manifest_path", "sim_dir",
@@ -72,6 +77,8 @@ def _absolute(path, repo_root):
 
 
 def _validate(cfg):
+    if cfg.pooling not in POOLINGS:
+        raise ConfigError("pooling must be one of %r, got %r" % (POOLINGS, cfg.pooling))
     for key in ("record_sha256_prefix", "freeze_sha256_prefix",
                 "cohort_manifest_sha256_prefix"):
         if not _HEX16.match(getattr(cfg, key)):
@@ -125,8 +132,9 @@ def load_profile(name_or_path, repo_root: Optional[str] = None) -> BankPlanConfi
         raw = json.load(fh)
     raw = {k: v for k, v in raw.items() if not k.startswith("_")}
     names = [f.name for f in fields(BankPlanConfig)]
+    optional = ("pooling",)             # Block 13: absent = the default
     unknown = sorted(set(raw) - set(names))
-    missing = sorted(set(names) - set(raw))
+    missing = sorted(set(names) - set(optional) - set(raw))
     if unknown or missing:
         raise ConfigError("profile %s: unknown keys %r, missing keys %r"
                           % (path, unknown, missing))
@@ -134,6 +142,8 @@ def load_profile(name_or_path, repo_root: Optional[str] = None) -> BankPlanConfi
                 "bytes_sample_rows", "rows_per_shard"):
         if isinstance(raw[key], bool) or not isinstance(raw[key], int):
             raise ConfigError("%s must be an integer, got %r" % (key, raw[key]))
+    if "pooling" in raw and raw["pooling"] not in POOLINGS:
+        raise ConfigError("pooling must be one of %r, got %r" % (POOLINGS, raw["pooling"]))
     if not isinstance(raw["drop_partial_topologies"], bool):
         raise ConfigError("drop_partial_topologies must be true or false, got %r"
                           % (raw["drop_partial_topologies"],))
