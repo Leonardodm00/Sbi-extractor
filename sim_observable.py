@@ -249,6 +249,19 @@ def build_pooled_ifr(spike_times_s,
 # --------------------------------------------------------------------------- #
 # windowing
 # --------------------------------------------------------------------------- #
+def build_normalised_ifr(spike_times_s, n_electrodes: int, T: float, dt: float,
+                         sigma_sm: float) -> np.ndarray:
+    """(K,) float32, K = int(T / dt): the normalised pooling of Block 13,
+    (N1)-(N5) of specs/SPEC.md -- each firing electrode's smoothed trace
+    (the DSN's compute_ifr_trace on that electrode alone) divided by its
+    own mean count per bin over the K bins, averaged over the firing
+    electrodes. Dimensionless, mean 1. spike_times_s: a list of n_electrodes
+    float64 arrays [s]. ValueError when no electrode fired.
+
+    CONTRACT (Block 13): the signature is fixed."""
+    raise NotImplementedError
+
+
 def window_trace(x, window_length: int, stride: Optional[int] = None
                  ) -> Tuple[np.ndarray, List[int]]:
     """Cut a trace into windows using MEAWindowDataset's exact rule.

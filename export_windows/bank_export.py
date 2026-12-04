@@ -72,6 +72,8 @@ import dsn_tree                         # noqa: E402
 import sbi_labels as SL                 # noqa: E402
 
 SCALE_CONVENTION = "per_electrode_mean"
+# [Block 13] the sidecar's scale_convention of a bank whose profile sets pooling "normalised"
+SCALE_CONVENTION_NORMALISED = "per_electrode_normalised"
 EXPORT_VERSION = 1
 # provenance["extraction"]["rate_rule"] (Block 12): the tool's constants, compared literally
 RATE_APPLIED = "applied"                        # the real arm (bank_real.py)

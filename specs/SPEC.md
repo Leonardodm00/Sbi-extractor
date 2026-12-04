@@ -1891,6 +1891,68 @@ digest, no plan and no row changes.
   `0ff531d`: contract digests, arrays and every other provenance key equal. bank_export 22 pass, bank_plan 41
   pass, cohort_map 11 pass, partial_topologies 10 pass (their skips are the ones they had before).
 
+### Block 13: the simulated bank's pooling (added 2026-12-04; SBI D-257 (2), D-262; the LindDUP retraining)
+
+The window test of SBI (`specs/LINDDUP_WINDOW_TEST.md` on SBI `sci/window_test`, D-257) pools a
+recorded window by dividing each electrode's trace by its own mean in the window before the average
+(its x^N, eq. (W8)). The retraining (D-262) needs the simulated bank pooled the same way. This block adds
+the choice to the simulated bank, as an optional profile key; the default changes nothing.
+
+- The key. `pooling` in the bank profile (`bank_plan_config.BankPlanConfig`), one of `"mean"` (the
+  default; absent = `"mean"`) and `"normalised"`; any other value refused (ConfigError). The plan's
+  `window` block holds `"pooling": "normalised"` only when it is `"normalised"`: a profile without the key,
+  or with `"mean"`, gives a plan byte for byte equal to the one written before this block (the
+  `mfr_max` pattern of Block 11). The export reads `plan["window"].get("pooling", "mean")`.
+- The mathematics, for one simulation (one window, the whole run: K = int(T / Delta_t) = W bins, D-041),
+  its n_e electrodes e (D-043) and their detected spike times S_e (det_t of det_ch == e):
+  - (N1) c_e[k] = |S_e intersect [k Delta_t, (k+1) Delta_t)|, k = 0..K-1 (np.histogram on the edges
+    arange(K+1) Delta_t, the last bin closed, as compute_ifr_trace).
+  - (N2) s_e = the DSN tree's compute_ifr_trace on the single electrode e (`reference_compute_ifr_trace`
+    with one group), as float64: spikes per bin.
+  - (N3) m_e = (1/K) sum_k c_e[k]; F = {e : m_e > 0}; n_F = |F|.
+  - (N4) `"mean"`: x = (1/n_e) sum_e s_e, cast to float32 -- today's `build_pooled_ifr` (per-electrode
+    mean, spikes per bin per electrode), unchanged.
+  - (N5) `"normalised"`: x[k] = (1/n_F) sum_{e in F} s_e[k] / m_e, cast to float32: each firing
+    electrode's trace divided by its own mean count, then averaged over the firing electrodes;
+    dimensionless, mean 1 up to the smoothing's leakage at the run's two ends (none: mode "reflect").
+    This is SBI's x^N (W8) for one window of W = K bins.
+  - (N6) The floor (D-075) is decided on the mean pooling's rate in every case: rate = mean_rate_hz of
+    the (N4) x, so a `"normalised"` bank keeps exactly the rows a `"mean"` bank of the same plan keeps,
+    and n_F = 0 (no detection) is always below the floor (rate 0) and dropped; `kept` and `rate_hz` of the
+    marker are those of (N4).
+- Interface. `sim_observable.build_normalised_ifr(spike_times_s, n_electrodes, T, dt, sigma_sm) ->
+  np.ndarray (K,) float32` implements (N1)-(N5) (raises ValueError for n_F = 0);
+  `bank_row.window_from_detections(det_t, det_ch, n_e, T, dt, sigma_sm, pooling="mean")` returns (N4)
+  or (N5); `bank_row.build_row(..., pooling="mean")` computes the rate from (N4) and x from the pooling;
+  `bank_export.export_task` passes the plan's pooling through.
+- The sidecar. `scale_convention` is `"per_electrode_mean"` (`bank_export.SCALE_CONVENTION`, unchanged)
+  for `"mean"`, and `"per_electrode_normalised"` (`bank_export.SCALE_CONVENTION_NORMALISED`, new) for
+  `"normalised"`: a contract field, so a normalised bank has its own contract digest and cannot be
+  concatenated with a mean bank. `provenance["pooling"]` = `"normalised"` is written only for a normalised
+  bank (outside the digest).
+- Not changed: launch_bank.sh, the gate, the markers' schema, the real bank (bank_real.py), every bank
+  written with `"mean"`.
+- Validation (a new suite `export_windows/smoke_test_bank_pooling.py`, on `bank_plan_fixture.py`'s
+  fixtures):
+  - T13a known answer: n_e identical spike trains give x = s / m (one electrode's trace over its mean);
+    every electrode's counts doubled exactly (each spike repeated) leaves (N5) unchanged, changes (N4).
+  - T13b reference: (N5) equals SBI's `wt_pool.pool_windows(counts, smoothed, W=K, pool="N")` on the same
+    spike times (SBI `hpc/pipeline/projects/linddup/window_test/wt_pool.py`, imported from the checkout
+    named by the environment variable `SBI_WINDOW_TEST_DIR`; SKIP with the reason when it is not set or not
+    importable), max |difference| <= 1e-5 x max(x) (float32 rounding of the two paths).
+  - T13c nothing else moved: a profile without `pooling` and one with `"mean"` give the plan's bytes and,
+    for the fixture's tasks, the shards' arrays and contract digests equal to the code at `78ec33a`.
+  - T13d a `"normalised"` plan of the same fixture keeps the same rows (theta, ids, markers' kept counts)
+    as the `"mean"` plan, every kept x is finite with mean within 2 % of 1 (the fixture's runs; the
+    tolerance from the smoothing's float32 rounding only, mode reflect), the sidecar's scale_convention is
+    `"per_electrode_normalised"`, and the gate accepts the bank.
+  - T13e refusals: `pooling` "sum" in the profile (ConfigError); a hand-edited plan whose window.pooling is
+    unknown (ExportError).
+  - `smoke_test_bank_export.py`, `smoke_test_bank_plan.py`, `smoke_test_bank_extraction_provenance.py`,
+    `smoke_test_partial_topologies.py`, `smoke_test_cohort_map.py` pass unchanged.
+- Depends on: Blocks 6.x (the profile and the plan), 7.1-7.2 (the rows and the export).
+- Status: drafted (contract `sci/pooling`).
+
 ## 6. Pipeline entry points
 
 Setup in a fresh environment (cloud sandbox or laptop):
