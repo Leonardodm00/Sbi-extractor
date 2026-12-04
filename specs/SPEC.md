@@ -1951,7 +1951,7 @@ the choice to the simulated bank, as an optional profile key; the default change
   - `smoke_test_bank_export.py`, `smoke_test_bank_plan.py`, `smoke_test_bank_extraction_provenance.py`,
     `smoke_test_partial_topologies.py`, `smoke_test_cohort_map.py` pass unchanged.
 - Depends on: Blocks 6.x (the profile and the plan), 7.1-7.2 (the rows and the export).
-- Status: drafted (contract `sci/pooling`).
+- Status: implemented 2026-12-04 (an implementer agent, Sonnet, SBI D-259/D-262; `cbd0445`, merged `26fa614`); smoke `export_windows/smoke_test_bank_pooling.py` 5 of 5 (the implementer's run and the orchestrator's at the gate; T13b against SBI's wt_pool: max difference 0); the five existing suites unchanged; final check `specs/test_reports/2026-12-04_1944_incremental.md` PASS WITH ISSUES (F1-F3 MINOR/NOTE, accepted; tests on `tester/2026-12-04_1944`).
 
 ## 6. Pipeline entry points
 
