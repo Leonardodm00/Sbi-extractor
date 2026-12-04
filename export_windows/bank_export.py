@@ -122,9 +122,19 @@ def load_plan(path) -> Dict:
     return plan
 
 
+def plan_pooling(plan) -> str:
+    """The plan's window pooling (Block 13): "mean" when the key is absent; ExportError for
+    any value but "mean" and "normalised" (a hand-edited plan)."""
+    pooling = plan["window"].get("pooling", "mean")
+    if pooling not in ROW.POOLINGS:
+        raise ExportError("the plan's window.pooling %r is neither of %r" % (pooling, ROW.POOLINGS))
+    return pooling
+
+
 def contract_kwargs(plan, nu_components) -> Dict:
     """The sidecar's contract fields: one value for every shard of the bank."""
     lab, win, inp = plan["label"], plan["window"], plan["inputs"]
+    scale = SCALE_CONVENTION_NORMALISED if plan_pooling(plan) == "normalised" else SCALE_CONVENTION
     latent_spec = {
         "kind": "campaign", "bank": plan["plan"],
         "param_names": lab["param_names"], "coord_physical": lab["coord"], "units": lab["units"],
@@ -138,7 +148,7 @@ def contract_kwargs(plan, nu_components) -> Dict:
         "cohort_manifest_sha256": inp["cohort_manifest_sha256"]}
     return {"param_names": lab["param_names"], "bounds_theta": lab["bounds_declared"],
             "coord": "unit_box", "fs": win["fs"], "w_size": win["dt"], "T_win": win["T"],
-            "W": win["W"], "scale_convention": SCALE_CONVENTION, "latent_spec": latent_spec,
+            "W": win["W"], "scale_convention": scale, "latent_spec": latent_spec,
             "nuisance_spec": {"kind": "none", "components": list(nu_components)},
             "realisation_spec": {"kind": "simulator_seed_run",
                                  "realisation_id": "the simulation's seed_run (D-072)"},
@@ -274,6 +284,7 @@ def export_task(plan, index, bank_root, log=print) -> Dict:
                           % (bank_root, ", ".join(o[:16] for o in others)))
     _check_inputs(plan)
     extraction = plan_extraction(plan)          # Block 12: once per task
+    pooling = plan_pooling(plan)                # Block 13: "mean" or "normalised"
     t = plan["tasks"][index]
     win, lab = plan["window"], plan["label"]
     task = task_inputs(plan, index)
@@ -324,7 +335,7 @@ def export_task(plan, index, bank_root, log=print) -> Dict:
             try:
                 row = ROW.build_row(det, spec, bounds, win["T"], win["dt"], win["sigma_sm"],
                                     win["n_e"], W, win["floor_hz"], win["floor_rtol"],
-                                    raw_topology=raw_topology[k])
+                                    raw_topology=raw_topology[k], pooling=pooling)
             except ROW.RowError as exc:
                 raise ExportError("%s: %s" % (path, exc))
             rates.append(row["rate_hz"])
@@ -361,6 +372,8 @@ def export_task(plan, index, bank_root, log=print) -> Dict:
                      "extraction": dict(extraction),
                      "git": plan.get("git"), "host": socket.gethostname(),
                      "built": _dt.datetime.now().astimezone().isoformat(timespec="seconds")}
+            if pooling == "normalised":         # Block 13: outside the digest
+                extra["pooling"] = pooling
             sidecar = lb.build_sidecar(extra=extra, **kwargs)
             name = "shard_%04d.npz" % chunk["shard"]
             lb.write_shard(os.path.join(bank_root, name), arrays, sidecar)
